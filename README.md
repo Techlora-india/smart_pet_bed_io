@@ -49,8 +49,20 @@ addresses. It probes TMP117 addresses `0x48`–`0x4B` on SDA 25/SCL 32 and retri
 every ten seconds if no valid sensor is available. Heating remains disabled
 while the TMP117 is missing or returning invalid readings.
 
+The sensor pinout is unchanged: default I2C SDA 21/SCL 22 behind the
+TCA9548A, secondary TMP117 I2C SDA 25/SCL 32, HX711 data GPIO 4/clock GPIO 16,
+heater GPIO 19. The firmware reads MLX90614 object/ambient temperatures and
+MAX30102 raw IR/red values on multiplexer channels 1–4, plus the HX711 raw
+signed count. Missing or invalid sensors are posted with explicit readiness
+flags and null readings. A failed default-I2C or mux access is retried after ten
+seconds; the bus is restarted before probing again. Missing per-channel sensors
+are also probed every ten seconds, while cloud telemetry continues with null
+values.
+
 After connecting to home Wi-Fi, the bed posts telemetry every three seconds
-and receives the latest desired command from `deviceSync`. The firmware
+and receives the latest desired command from `deviceSync`. The load-cell output
+is an uncalibrated raw count, not weight. The MAX30102 values are raw optical
+counts, not heart rate or SpO2; pet presence is not inferred. The firmware
 synchronizes its clock with NTP before making HTTPS requests so certificate
 validity checks use the correct time.
 

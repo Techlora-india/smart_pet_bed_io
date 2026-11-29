@@ -32,6 +32,95 @@ function getHeader(headers, name) {
   return Array.isArray(value) ? value[0] : value;
 }
 
+function parseSensorReadings(sensors, currentTemp) {
+  if (!sensors || typeof sensors !== 'object' || Array.isArray(sensors)) {
+    return { error: 'Sensor telemetry must be a JSON object.' };
+  }
+  const allowedFields = new Set([
+    'tmp117Ready',
+    'loadCellReady',
+    'loadCellRaw',
+    'mlx90614',
+    'max30102',
+  ]);
+  if (Object.keys(sensors).some((field) => !allowedFields.has(field)) ||
+      typeof sensors.tmp117Ready !== 'boolean' ||
+      typeof sensors.loadCellReady !== 'boolean' ||
+      !Object.hasOwn(sensors, 'loadCellRaw') ||
+      !Array.isArray(sensors.mlx90614) ||
+      sensors.mlx90614.length !== 4 ||
+      !Array.isArray(sensors.max30102) ||
+      sensors.max30102.length !== 4) {
+    return { error: 'Sensor telemetry is incomplete or contains unsupported fields.' };
+  }
+
+  const raw = sensors.loadCellRaw;
+  if ((sensors.loadCellReady &&
+        (!Number.isInteger(raw) || raw < -8388608 || raw > 8388607)) ||
+      (!sensors.loadCellReady && raw !== null) ||
+      (sensors.tmp117Ready &&
+        (typeof currentTemp !== 'number' || !Number.isFinite(currentTemp)))) {
+    return { error: 'Sensor readiness does not match the reported readings.' };
+  }
+
+  const mlx90614 = sensors.mlx90614.map((reading, index) => {
+    if (!reading || typeof reading !== 'object' || Array.isArray(reading) ||
+        reading.channel !== index + 1 ||
+        typeof reading.ready !== 'boolean') return null;
+    const objectTemp = reading.objectTempC;
+    const ambientTemp = reading.ambientTempC;
+    const valuesValid = Number.isFinite(objectTemp) &&
+      objectTemp >= -100 && objectTemp <= 200 &&
+      Number.isFinite(ambientTemp) &&
+      ambientTemp >= -100 && ambientTemp <= 200;
+    if ((reading.ready && !valuesValid) ||
+        (!reading.ready &&
+          (objectTemp !== null || ambientTemp !== null))) return null;
+    return {
+      channel: reading.channel,
+      ready: reading.ready,
+      objectTempC: objectTemp,
+      ambientTempC: ambientTemp,
+    };
+  });
+  if (mlx90614.some((reading) => reading === null)) {
+    return { error: 'MLX90614 telemetry contains invalid channel readings.' };
+  }
+
+  const max30102 = sensors.max30102.map((reading, index) => {
+    if (!reading || typeof reading !== 'object' || Array.isArray(reading) ||
+        reading.channel !== index + 1 ||
+        typeof reading.ready !== 'boolean') return null;
+    const valuesValid = Number.isInteger(reading.ir) &&
+      reading.ir >= 0 && reading.ir <= 0x3FFFF &&
+      Number.isInteger(reading.red) &&
+      reading.red >= 0 && reading.red <= 0x3FFFF;
+    if ((reading.ready && !valuesValid) ||
+        (!reading.ready && (reading.ir !== null || reading.red !== null))) {
+      return null;
+    }
+    return {
+      channel: reading.channel,
+      ready: reading.ready,
+      ir: reading.ir,
+      red: reading.red,
+    };
+  });
+  if (max30102.some((reading) => reading === null)) {
+    return { error: 'MAX30102 telemetry contains invalid channel readings.' };
+  }
+
+  return {
+    value: {
+      tmp117Ready: sensors.tmp117Ready,
+      loadCellReady: sensors.loadCellReady,
+      loadCellRaw: raw,
+      mlx90614,
+      max30102,
+    },
+  };
+}
+
 function parsePayload(body) {
   if (typeof body !== 'string' || Buffer.byteLength(body, 'utf8') > MAX_BODY_BYTES) {
     return { error: 'Request body is missing or too large.' };
@@ -58,6 +147,7 @@ function parsePayload(body) {
     'mode',
     'petPresent',
     'firmwareVersion',
+    'sensors',
   ]);
   if (Object.keys(payload).some((field) => !allowedFields.has(field))) {
     return { error: 'Request body contains unsupported fields.' };
@@ -91,6 +181,13 @@ function parsePayload(body) {
     return { error: 'Invalid device identity or telemetry fields.' };
   }
 
+  let sensors;
+  if (Object.hasOwn(payload, 'sensors')) {
+    const parsedSensors = parseSensorReadings(payload.sensors, currentTemp);
+    if (parsedSensors.error) return parsedSensors;
+    sensors = parsedSensors.value;
+  }
+
   // Legacy command and owner fields are accepted for wire compatibility only.
   return {
     value: {
@@ -98,6 +195,7 @@ function parsePayload(body) {
       firmwareVersion,
       currentTemp,
       heaterOn: payload.heaterOn,
+      sensors,
     },
   };
 }
@@ -156,13 +254,24 @@ exports.main = async (event) => {
     return serviceUnavailable('Device sync database service is not configured.');
   }
 
-  const { deviceId, firmwareVersion, currentTemp, heaterOn } = parsed.value;
+  const {
+    deviceId,
+    firmwareVersion,
+    currentTemp,
+    heaterOn,
+    sensors,
+  } = parsed.value;
   try {
     const telemetry = {
       firmware_version: firmwareVersion,
       current_temp: currentTemp,
       heater_on: heaterOn,
       last_seen: new Date().toISOString(),
+      tmp117_ready: sensors?.tmp117Ready ?? false,
+      load_cell_ready: sensors?.loadCellReady ?? false,
+      load_cell_raw: sensors?.loadCellRaw ?? null,
+      mlx90614_readings: sensors?.mlx90614 ?? [],
+      max30102_readings: sensors?.max30102 ?? [],
     };
     const updateFilter = new URLSearchParams({
       device_id: `eq.${deviceId}`,

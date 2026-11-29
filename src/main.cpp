@@ -19,7 +19,7 @@
 #endif
 
 // ===================== OTA CONFIGURATION =====================
-const int   CURRENT_VERSION = 2;
+const int   CURRENT_VERSION = 3;
 const char* VERSION_URL  =
     "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/var.txt";
 const char* FIRMWARE_URL =
@@ -67,16 +67,45 @@ OtaConfig otaConfig;
 #define WIFI_LOSS_AP_TIMEOUT_MS 60000
 #define WIFI_AP_RECOVERY_GRACE_MS 60000
 #define TMP117_RETRY_INTERVAL_MS 10000
+#define SENSOR_RETRY_INTERVAL_MS 10000
 #define MAX_PROVISION_BODY_BYTES 512
 #define MAX_SAFE_TEMP_C 45.0f
 #define TEMP_HYSTERESIS_C 0.3f
 
 // ===================== GLOBAL OBJECTS =====================
+constexpr uint8_t MUX_SENSOR_FIRST_CHANNEL = 1;
+constexpr uint8_t MUX_SENSOR_CHANNEL_COUNT = 4;
+
 TwoWire I2C_SEC(1);
 HX711 scale;
 Adafruit_TMP117 tmp117;
-Adafruit_MLX90614 mlx;
+Adafruit_MLX90614 mlxSensors[MUX_SENSOR_CHANNEL_COUNT];
 MAX30105 particleSensor;
+
+struct Mlx90614Reading {
+    bool ready = false;
+    float objectTempC = NAN;
+    float ambientTempC = NAN;
+};
+
+struct Max30102Reading {
+    bool ready = false;
+    uint32_t ir = 0;
+    uint32_t red = 0;
+};
+
+Mlx90614Reading mlxReadings[MUX_SENSOR_CHANNEL_COUNT];
+Max30102Reading maxReadings[MUX_SENSOR_CHANNEL_COUNT];
+bool mlxInitialized[MUX_SENSOR_CHANNEL_COUNT] = {};
+uint32_t mlxRetryAt[MUX_SENSOR_CHANNEL_COUNT] = {};
+bool maxInitialized[MUX_SENSOR_CHANNEL_COUNT] = {};
+uint32_t maxRetryAt[MUX_SENSOR_CHANNEL_COUNT] = {};
+bool defaultI2cReady = false;
+bool secondaryI2cReady = false;
+bool muxReady = false;
+uint32_t muxRetryAt = 0;
+bool loadCellReady = false;
+long loadCellRaw = 0;
 
 Preferences prefs;
 WebServer   apServer(80);
@@ -134,6 +163,10 @@ String getDeviceId();
 void waitWithButton(uint32_t ms);
 bool devicePresent(TwoWire &bus, uint8_t address);
 bool initializeTmp117();
+bool restartDefaultI2c();
+bool restartSecondaryI2c();
+bool retryDue(uint32_t retryAt);
+void deferMuxRetry();
 void logI2cDevices(TwoWire &bus, const char* busName);
 
 // ===================== I2C PRESENCE =====================
@@ -143,14 +176,17 @@ bool devicePresent(TwoWire &bus, uint8_t address) {
 }
 
 // ===================== TCA9548A =====================
-void tca_select(uint8_t channel) {
-    if (channel > 7) return;
+bool tca_select(uint8_t channel) {
+    if (channel > 7) return false;
     Wire.beginTransmission(TCAADDR);
     Wire.write(1 << channel);
-    if (Wire.endTransmission() != 0) {
+    const uint8_t result = Wire.endTransmission();
+    if (result != 0) {
         Serial.printf("[MUX] Channel %u select FAILED\n", channel);
+        return false;
     }
     delay(5);
+    return true;
 }
 
 void reset_mux() {
@@ -214,9 +250,11 @@ void test_mux_sensors() {
 
         // ---- MLX90614 ----
         if (devicePresent(Wire, 0x5A) || devicePresent(Wire, 0x5B)) {
-            if (mlx.begin()) {
-                float objTemp = mlx.readObjectTempC();
-                float ambTemp = mlx.readAmbientTempC();
+            const uint8_t address = devicePresent(Wire, 0x5A) ? 0x5A : 0x5B;
+            Adafruit_MLX90614& channelMlx = mlxSensors[ch - 1];
+            if (channelMlx.begin(address, &Wire)) {
+                float objTemp = channelMlx.readObjectTempC();
+                float ambTemp = channelMlx.readAmbientTempC();
 
                 // Reject the fake 328.23 °C returned when comm fails
                 if (objTemp > 200.0f || objTemp < -100.0f) {
@@ -487,6 +525,8 @@ void logI2cDevices(TwoWire &bus, const char* busName) {
 }
 
 bool initializeTmp117() {
+    if (!secondaryI2cReady) return false;
+
     const uint8_t addresses[] = {0x48, 0x49, 0x4A, 0x4B};
     for (uint8_t address : addresses) {
         if (!devicePresent(I2C_SEC, address)) continue;
@@ -515,8 +555,45 @@ bool initializeTmp117() {
     return false;
 }
 
+bool retryDue(uint32_t retryAt) {
+    return retryAt == 0 || static_cast<int32_t>(millis() - retryAt) >= 0;
+}
+
+bool restartDefaultI2c() {
+    Wire.end();
+    delay(2);
+    defaultI2cReady = Wire.begin(I2C_SDA_DEFAULT, I2C_SCL_DEFAULT);
+    if (defaultI2cReady) {
+        Wire.setClock(100000);
+        Serial.println("[I2C] Default bus recovered.");
+    } else {
+        Serial.println("[I2C] Default bus restart failed; retrying later.");
+    }
+    return defaultI2cReady;
+}
+
+bool restartSecondaryI2c() {
+    I2C_SEC.end();
+    delay(2);
+    secondaryI2cReady =
+        I2C_SEC.begin(I2C_SDA_TEMP, I2C_SCL_TEMP, 100000);
+    if (!secondaryI2cReady) {
+        Serial.println("[I2C] Secondary bus restart failed; retrying later.");
+    } else {
+        Serial.println("[I2C] Secondary bus recovered.");
+    }
+    return secondaryI2cReady;
+}
+
+void deferMuxRetry() {
+    defaultI2cReady = false;
+    muxReady = false;
+    muxRetryAt = millis() + SENSOR_RETRY_INTERVAL_MS;
+}
+
 void readTelemetry() {
     currentTemp = NAN;
+    loadCellReady = false;
     if (tmp117_found) {
         sensors_event_t tempEvent;
         if (tmp117.getEvent(&tempEvent) &&
@@ -532,6 +609,105 @@ void readTelemetry() {
             Serial.println("[WARN] TMP117 read failed; heater disabled and sensor discovery will retry.");
         }
     }
+
+    if (scale.is_ready()) {
+        loadCellRaw = scale.read();
+        loadCellReady = true;
+    }
+
+    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
+        mlxReadings[index] = Mlx90614Reading{};
+        maxReadings[index] = Max30102Reading{};
+    }
+
+    if (!defaultI2cReady) {
+        if (!retryDue(muxRetryAt)) return;
+        if (!restartDefaultI2c()) {
+            deferMuxRetry();
+            return;
+        }
+    }
+
+    if (!muxReady) {
+        if (!retryDue(muxRetryAt)) return;
+        if (!tca_select(MUX_SENSOR_FIRST_CHANNEL)) {
+            deferMuxRetry();
+            return;
+        }
+        muxReady = true;
+        muxRetryAt = 0;
+    }
+
+    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
+        const uint8_t channel = MUX_SENSOR_FIRST_CHANNEL + index;
+        if (!tca_select(channel)) {
+            deferMuxRetry();
+            break;
+        }
+
+        if (!mlxInitialized[index] && retryDue(mlxRetryAt[index])) {
+            const uint8_t mlxAddress = devicePresent(Wire, 0x5A)
+                ? 0x5A
+                : devicePresent(Wire, 0x5B) ? 0x5B : 0;
+            if (mlxAddress == 0) {
+                mlxRetryAt[index] = millis() + SENSOR_RETRY_INTERVAL_MS;
+            } else {
+                mlxInitialized[index] =
+                    mlxSensors[index].begin(mlxAddress, &Wire);
+                if (mlxInitialized[index]) {
+                    mlxRetryAt[index] = 0;
+                    Serial.printf("[SENSOR] MLX90614 initialized on MUX channel %u.\n",
+                                  channel);
+                } else {
+                    mlxRetryAt[index] = millis() + SENSOR_RETRY_INTERVAL_MS;
+                }
+            }
+        }
+        if (mlxInitialized[index]) {
+            const float objectTemp = mlxSensors[index].readObjectTempC();
+            const float ambientTemp = mlxSensors[index].readAmbientTempC();
+            if (isfinite(objectTemp) && objectTemp >= -100.0f &&
+                objectTemp <= 200.0f && isfinite(ambientTemp) &&
+                ambientTemp >= -100.0f && ambientTemp <= 200.0f) {
+                mlxReadings[index].ready = true;
+                mlxReadings[index].objectTempC = objectTemp;
+                mlxReadings[index].ambientTempC = ambientTemp;
+            } else {
+                mlxInitialized[index] = false;
+                mlxRetryAt[index] = millis() + SENSOR_RETRY_INTERVAL_MS;
+            }
+        }
+
+        if (!maxInitialized[index] && retryDue(maxRetryAt[index])) {
+            if (devicePresent(Wire, 0x57)) {
+                maxInitialized[index] =
+                    particleSensor.begin(Wire, I2C_SPEED_STANDARD);
+                if (maxInitialized[index]) {
+                    particleSensor.setup();
+                    maxRetryAt[index] = 0;
+                    Serial.printf("[SENSOR] MAX30102 initialized on MUX channel %u.\n",
+                                  channel);
+                } else {
+                    maxRetryAt[index] = millis() + SENSOR_RETRY_INTERVAL_MS;
+                }
+            } else {
+                maxRetryAt[index] = millis() + SENSOR_RETRY_INTERVAL_MS;
+            }
+        }
+        if (maxInitialized[index]) {
+            const uint32_t ir = particleSensor.getIR();
+            const uint32_t red = particleSensor.getRed();
+            if (ir <= 0x3FFFF && red <= 0x3FFFF) {
+                maxReadings[index].ready = true;
+                maxReadings[index].ir = ir;
+                maxReadings[index].red = red;
+            } else {
+                maxInitialized[index] = false;
+                maxRetryAt[index] = millis() + SENSOR_RETRY_INTERVAL_MS;
+            }
+        }
+    }
+    if (muxReady && !tca_select(0)) deferMuxRetry();
     petPresent = false;
 }
 
@@ -613,7 +789,28 @@ void syncCloud() {
 
     if (!ensureSystemTime()) return;
 
-    readTelemetry();
+    Serial.printf("[TELEMETRY] TMP117=%s",
+                  isfinite(currentTemp) ? "ready" : "unavailable");
+    if (isfinite(currentTemp)) Serial.printf(" %.2f C", currentTemp);
+    Serial.printf("; HX711=%s", loadCellReady ? "ready" : "unavailable");
+    if (loadCellReady) Serial.printf(" raw=%ld", loadCellRaw);
+    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
+        const uint8_t channel = MUX_SENSOR_FIRST_CHANNEL + index;
+        if (mlxReadings[index].ready) {
+            Serial.printf("; MLX ch%u obj=%.2f C amb=%.2f C",
+                          channel,
+                          mlxReadings[index].objectTempC,
+                          mlxReadings[index].ambientTempC);
+        }
+        if (maxReadings[index].ready) {
+            Serial.printf("; MAX ch%u IR=%lu RED=%lu",
+                          channel,
+                          static_cast<unsigned long>(maxReadings[index].ir),
+                          static_cast<unsigned long>(maxReadings[index].red));
+        }
+    }
+    Serial.println();
+
     WiFiClientSecure client;
     const char* caCertificate = strlen(CLOUDBASE_CA_CERT) > 0
         ? CLOUDBASE_CA_CERT
@@ -632,13 +829,52 @@ void syncCloud() {
     JsonDocument request;
     request["deviceId"] = deviceId;
     request["userId"] = wifiUserId;
-    request["currentTemp"] = currentTemp;
+    if (isfinite(currentTemp)) {
+        request["currentTemp"] = currentTemp;
+    } else {
+        request["currentTemp"] = nullptr;
+    }
     request["targetTemp"] = targetTemp;
     request["powerState"] = powerState;
     request["heaterOn"] = digitalRead(HEATER_PIN) == HIGH;
     request["mode"] = mode;
     request["petPresent"] = petPresent;
     request["firmwareVersion"] = CURRENT_VERSION;
+    JsonObject sensors = request["sensors"].to<JsonObject>();
+    sensors["tmp117Ready"] = isfinite(currentTemp);
+    sensors["loadCellReady"] = loadCellReady;
+    if (loadCellReady) {
+        sensors["loadCellRaw"] = loadCellRaw;
+    } else {
+        sensors["loadCellRaw"] = nullptr;
+    }
+
+    JsonArray mlxArray = sensors["mlx90614"].to<JsonArray>();
+    JsonArray maxArray = sensors["max30102"].to<JsonArray>();
+    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
+        const uint8_t channel = MUX_SENSOR_FIRST_CHANNEL + index;
+        JsonObject mlx = mlxArray.add<JsonObject>();
+        mlx["channel"] = channel;
+        mlx["ready"] = mlxReadings[index].ready;
+        if (mlxReadings[index].ready) {
+            mlx["objectTempC"] = mlxReadings[index].objectTempC;
+            mlx["ambientTempC"] = mlxReadings[index].ambientTempC;
+        } else {
+            mlx["objectTempC"] = nullptr;
+            mlx["ambientTempC"] = nullptr;
+        }
+
+        JsonObject max = maxArray.add<JsonObject>();
+        max["channel"] = channel;
+        max["ready"] = maxReadings[index].ready;
+        if (maxReadings[index].ready) {
+            max["ir"] = maxReadings[index].ir;
+            max["red"] = maxReadings[index].red;
+        } else {
+            max["ir"] = nullptr;
+            max["red"] = nullptr;
+        }
+    }
     String payload;
     serializeJson(request, payload);
 
@@ -807,16 +1043,26 @@ void setup() {
     reset_mux();
 
     // ---- I2C buses ----
-    Wire.begin(I2C_SDA_DEFAULT, I2C_SCL_DEFAULT);
-    Wire.setClock(100000);
+    defaultI2cReady = Wire.begin(I2C_SDA_DEFAULT, I2C_SCL_DEFAULT);
+    if (defaultI2cReady) Wire.setClock(100000);
     Serial.printf("[INIT] Default I2C   SDA:%d SCL:%d\n",
                   I2C_SDA_DEFAULT, I2C_SCL_DEFAULT);
 
-    I2C_SEC.begin(I2C_SDA_TEMP, I2C_SCL_TEMP, 100000);
+    secondaryI2cReady =
+        I2C_SEC.begin(I2C_SDA_TEMP, I2C_SCL_TEMP, 100000);
     Serial.printf("[INIT] Secondary I2C SDA:%d SCL:%d\n",
                   I2C_SDA_TEMP, I2C_SCL_TEMP);
-    logI2cDevices(Wire, "Default bus");
-    logI2cDevices(I2C_SEC, "Secondary bus");
+    if (defaultI2cReady) {
+        logI2cDevices(Wire, "Default bus");
+    } else {
+        Serial.println("[I2C] Default bus unavailable; sensor scan deferred.");
+        muxRetryAt = millis() + SENSOR_RETRY_INTERVAL_MS;
+    }
+    if (secondaryI2cReady) {
+        logI2cDevices(I2C_SEC, "Secondary bus");
+    } else {
+        Serial.println("[I2C] Secondary bus unavailable; TMP117 scan deferred.");
+    }
 
     // ---- HX711 ----
     scale.begin(HX711_DAT, HX711_SCK);
@@ -935,6 +1181,7 @@ void loop() {
     if (!tmp117_found &&
         millis() - lastTmp117Retry >= TMP117_RETRY_INTERVAL_MS) {
         lastTmp117Retry = millis();
+        if (!secondaryI2cReady) restartSecondaryI2c();
         tmp117_found = initializeTmp117();
     }
     if (WiFi.status() != WL_CONNECTED ||
