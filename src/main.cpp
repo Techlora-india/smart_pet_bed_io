@@ -8,9 +8,16 @@
 #include <ArduinoJson.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <BLESecurity.h>
 #include <HTTPClient.h>
-#include <WebServer.h>
 #include <Preferences.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/portmacro.h>
 #include <esp_mac.h>
 #include <time.h>
 #include "cloudbase_root_ca.h"
@@ -36,7 +43,7 @@ const char* FIRMWARE_URL =
 #define CLOUDBASE_CA_CERT ""
 #endif
 #ifndef ENABLE_LEGACY_OTA
-#define ENABLE_LEGACY_OTA 1
+#define ENABLE_LEGACY_OTA 0
 #endif
 
 // Populated at runtime in setup()
@@ -61,16 +68,28 @@ OtaConfig otaConfig;
 #define LONG_PRESS_MS    10000
 #define DEBOUNCE_MS      50
 #define OTA_CHECK_MS     60000    // re-check OTA every 60 s
-#define SYNC_INTERVAL_MS 3000
+#define SYNC_INTERVAL_MS 2000
 #define COMMAND_TIMEOUT_MS 15000
 #define WIFI_RETRY_INTERVAL_MS 15000
-#define WIFI_LOSS_AP_TIMEOUT_MS 60000
-#define WIFI_AP_RECOVERY_GRACE_MS 60000
+#define BLE_WIFI_STATUS_GRACE_MS 5000
 #define TMP117_RETRY_INTERVAL_MS 10000
 #define SENSOR_RETRY_INTERVAL_MS 10000
-#define MAX_PROVISION_BODY_BYTES 512
-#define MAX_SAFE_TEMP_C 45.0f
+#define MAX_SAFE_TEMP_C 55.0f
 #define TEMP_HYSTERESIS_C 0.3f
+#define BLE_PROTOCOL_VERSION 1
+#define BLE_WIFI_SCAN_MAX_NETWORKS 50
+
+// Version 1 of the provisioning/read-only diagnostics GATT service.
+static const char* BLE_SERVICE_UUID = "4fafc201-1fb5-459e-8fcc-c5c9c331914b";
+static const char* BLE_DEVICE_ID_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d1";
+static const char* BLE_PROTOCOL_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d2";
+static const char* BLE_STATUS_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d3";
+static const char* BLE_COMMAND_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d4";
+static const char* BLE_SSID_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d5";
+static const char* BLE_PASSWORD_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d6";
+static const char* BLE_USER_ID_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d7";
+static const char* BLE_NETWORKS_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d8";
+static const char* BLE_TELEMETRY_UUID = "beb5483e-36e1-4688-b7f5-ea07361b26d9";
 
 // ===================== GLOBAL OBJECTS =====================
 constexpr uint8_t MUX_SENSOR_FIRST_CHANNEL = 1;
@@ -108,34 +127,84 @@ bool loadCellReady = false;
 long loadCellRaw = 0;
 
 Preferences prefs;
-WebServer   apServer(80);
 
 bool   tmp117_found = false;
-bool   apMode       = false;
 String wifiSsid;
 String wifiPass;
 String wifiUserId;
 String deviceId;
-String apName;
-String apReason = "setup_required";
-bool apServerStarted = false;
 bool powerState = false;
-bool provisioningRestartPending = false;
 float targetTemp = 28.0f;
 String mode = "auto";
 float currentTemp = NAN;
 bool petPresent = false;
 uint32_t lastSync = 0;
 uint32_t lastSensorRead = 0;
+uint32_t lastSensorLog = 0;
 uint32_t lastCloudSuccess = 0;
 uint32_t lastValidSensorRead = 0;
 uint32_t lastWifiRetry = 0;
-uint32_t wifiDisconnectedAt = 0;
-uint32_t wifiConnectedSince = 0;
 uint32_t lastTmp117Retry = 0;
-uint32_t provisioningRestartAt = 0;
+uint32_t cloudSyncIntervalMs = SYNC_INTERVAL_MS;
+uint8_t cloudSyncFailures = 0;
 bool systemTimeSyncStarted = false;
 uint32_t lastTimeSyncLog = 0;
+bool commissioningMode = false;
+uint32_t wifiConnectStartedAt = 0;
+uint8_t lastBleStatus[5] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+uint8_t bleWifiScanState = 0;
+uint8_t bleProvisionResult = 0;
+bool bleWifiScanStarted = false;
+QueueHandle_t bleCommandQueue = nullptr;
+portMUX_TYPE bleCredentialsMux = portMUX_INITIALIZER_UNLOCKED;
+char blePendingSsid[33] = {};
+char blePendingPassword[64] = {};
+char blePendingUserId[129] = {};
+BLEServer* bleServer = nullptr;
+bool bleStackInitialized = false;
+BLECharacteristic* bleStatusCharacteristic = nullptr;
+BLECharacteristic* bleNetworksCharacteristic = nullptr;
+BLECharacteristic* bleTelemetryCharacteristic = nullptr;
+
+enum BleCommand : uint8_t {
+    BLE_COMMAND_SCAN_WIFI = 1,
+    BLE_COMMAND_SAVE_WIFI = 2,
+    BLE_COMMAND_RETRY_WIFI = 3,
+};
+
+class FixedCapacityStream final : public Stream {
+public:
+    FixedCapacityStream(char* buffer, size_t capacity)
+        : buffer_(buffer), capacity_(capacity) {}
+
+    size_t write(uint8_t value) override {
+        return write(&value, 1);
+    }
+
+    size_t write(const uint8_t* data, size_t length) override {
+        if (length > capacity_ - length_) {
+            overflowed_ = true;
+            return 0;
+        }
+        memcpy(buffer_ + length_, data, length);
+        length_ += length;
+        return length;
+    }
+
+    int available() override { return 0; }
+    int read() override { return -1; }
+    int peek() override { return -1; }
+    void flush() override {}
+
+    size_t length() const { return length_; }
+    bool overflowed() const { return overflowed_; }
+
+private:
+    char* buffer_;
+    size_t capacity_;
+    size_t length_ = 0;
+    bool overflowed_ = false;
+};
 
 // Button state machine
 uint32_t btnPressStart    = 0;
@@ -147,13 +216,14 @@ uint32_t lastOtaCheck = 0;
 
 // ===================== FORWARD DECLS =====================
 void handleBootButton();
-void startAPMode(const char* reason = "setup_required");
-void handleRoot();
-void handleSave();
+void startBleProvisioning();
+void stopBleProvisioning();
+void processBleCommands();
+void processBleWifiScan();
+void publishBleStatus(bool force = false);
+void publishBleTelemetry();
 void connectWiFi();
 void sendBootAck();
-void handleScan();
-void handleProvision();
 void syncCloud();
 bool ensureSystemTime();
 void readTelemetry();
@@ -168,6 +238,471 @@ bool restartSecondaryI2c();
 bool retryDue(uint32_t retryAt);
 void deferMuxRetry();
 void logI2cDevices(TwoWire &bus, const char* busName);
+
+void publishBleStatus(bool force) {
+    if (bleStatusCharacteristic == nullptr) return;
+
+    uint8_t wifiState = 0;
+    if (!wifiSsid.isEmpty() && !wifiUserId.isEmpty()) {
+        if (WiFi.status() == WL_CONNECTED) {
+            wifiState = 2;
+        } else if (WiFi.status() == WL_CONNECT_FAILED ||
+                   WiFi.status() == WL_NO_SSID_AVAIL ||
+                   (wifiConnectStartedAt != 0 &&
+                    millis() - wifiConnectStartedAt > WIFI_RETRY_INTERVAL_MS)) {
+            wifiState = 3;
+        } else {
+            wifiState = 1;
+        }
+    }
+    const uint8_t status[5] = {
+        wifiState,
+        static_cast<uint8_t>(
+            lastCloudSuccess != 0 &&
+            millis() - lastCloudSuccess <= COMMAND_TIMEOUT_MS),
+        static_cast<uint8_t>(commissioningMode),
+        bleWifiScanState,
+        bleProvisionResult,
+    };
+    const bool changed = memcmp(status, lastBleStatus, sizeof(status)) != 0;
+    if (!force && !changed) return;
+
+    bleStatusCharacteristic->setValue(status, sizeof(status));
+    bleStatusCharacteristic->notify();
+    memcpy(lastBleStatus, status, sizeof(status));
+}
+
+void sendBleNetworkFrame(uint8_t index, uint8_t count, int8_t rssi,
+                         uint8_t secure, const String& ssid) {
+    if (bleNetworksCharacteristic == nullptr) return;
+    constexpr size_t CHUNK_BYTES = 14;
+    if (count == 0) {
+        const uint8_t emptyFrame[6] = {};
+        bleNetworksCharacteristic->setValue(emptyFrame, sizeof(emptyFrame));
+        bleNetworksCharacteristic->notify();
+        return;
+    }
+    const uint8_t ssidLength = static_cast<uint8_t>(
+        min(static_cast<size_t>(ssid.length()), static_cast<size_t>(32)));
+    uint8_t frame[6 + CHUNK_BYTES] = {};
+    for (uint8_t offset = 0; offset < ssidLength; offset += CHUNK_BYTES) {
+        const uint8_t chunkSize = static_cast<uint8_t>(
+            min(static_cast<size_t>(ssidLength - offset), CHUNK_BYTES));
+        frame[0] = index;
+        frame[1] = count;
+        frame[2] = static_cast<uint8_t>(rssi);
+        frame[3] = secure;
+        frame[4] = ssidLength;
+        frame[5] = offset;
+        memcpy(frame + 6, ssid.c_str() + offset, chunkSize);
+        bleNetworksCharacteristic->setValue(frame, 6 + chunkSize);
+        bleNetworksCharacteristic->notify();
+        delay(15);
+    }
+}
+
+void processBleWifiScan() {
+    if (!bleWifiScanStarted) return;
+    const int result = WiFi.scanComplete();
+    if (result == WIFI_SCAN_RUNNING) return;
+
+    if (result < 0) {
+        Serial.printf("[BLE] Wi-Fi scan failed (code=%d).\n", result);
+        sendBleNetworkFrame(0, 0, 0, 0, "");
+        bleWifiScanState = 3;
+        bleWifiScanStarted = false;
+        WiFi.scanDelete();
+        publishBleStatus(true);
+        return;
+    }
+
+    uint8_t count = 0;
+    for (int index = 0; index < result && count < BLE_WIFI_SCAN_MAX_NETWORKS;
+         ++index) {
+        if (!WiFi.SSID(index).isEmpty()) ++count;
+    }
+    uint8_t frameIndex = 0;
+    for (int index = 0; index < result && frameIndex < count; ++index) {
+        const String ssid = WiFi.SSID(index);
+        if (ssid.isEmpty()) continue;
+        sendBleNetworkFrame(
+            frameIndex++, count,
+            static_cast<int8_t>(constrain(WiFi.RSSI(index), -127, 0)),
+            static_cast<uint8_t>(WiFi.encryptionType(index) != WIFI_AUTH_OPEN),
+            ssid);
+        delay(15);
+    }
+    if (count == 0) sendBleNetworkFrame(0, 0, 0, 0, "");
+    WiFi.scanDelete();
+    bleWifiScanState = 2;
+    bleWifiScanStarted = false;
+    Serial.printf("[BLE] Wi-Fi scan complete; %u network(s) reported.\n", count);
+    publishBleStatus(true);
+}
+
+void processBleCommands() {
+    if (bleCommandQueue == nullptr) return;
+    uint8_t command = 0;
+    if (xQueueReceive(bleCommandQueue, &command, 0) != pdTRUE) return;
+
+    if (command == BLE_COMMAND_SCAN_WIFI) {
+        if (bleWifiScanStarted) return;
+        bleWifiScanState = 1;
+        bleWifiScanStarted = true;
+        WiFi.scanDelete();
+        const int scanResult = WiFi.scanNetworks(true, true);
+        if (scanResult != WIFI_SCAN_RUNNING && scanResult < 0) {
+            bleWifiScanStarted = false;
+            bleWifiScanState = 3;
+            Serial.printf("[BLE] Unable to start Wi-Fi scan (code=%d).\n",
+                          scanResult);
+        } else {
+            Serial.println("[BLE] Wi-Fi scan started.");
+        }
+        publishBleStatus(true);
+        return;
+    }
+
+    if (command == BLE_COMMAND_RETRY_WIFI) {
+        if (!wifiSsid.isEmpty() && !wifiUserId.isEmpty()) {
+            WiFi.reconnect();
+            wifiConnectStartedAt = millis();
+            lastWifiRetry = millis();
+            Serial.println("[BLE] Requested a Wi-Fi reconnect.");
+        }
+        publishBleStatus(true);
+        return;
+    }
+
+    if (command != BLE_COMMAND_SAVE_WIFI) return;
+    bleProvisionResult = 0;
+    if (!commissioningMode) {
+        bleProvisionResult = 4;
+        Serial.println("[BLE] Provisioning is not enabled; credentials were ignored.");
+        publishBleStatus(true);
+        return;
+    }
+
+    char ssidBuffer[sizeof(blePendingSsid)];
+    char passwordBuffer[sizeof(blePendingPassword)];
+    char userIdBuffer[sizeof(blePendingUserId)];
+    portENTER_CRITICAL(&bleCredentialsMux);
+    memcpy(ssidBuffer, blePendingSsid, sizeof(ssidBuffer));
+    memcpy(passwordBuffer, blePendingPassword, sizeof(passwordBuffer));
+    memcpy(userIdBuffer, blePendingUserId, sizeof(userIdBuffer));
+    portEXIT_CRITICAL(&bleCredentialsMux);
+    ssidBuffer[sizeof(ssidBuffer) - 1] = '\0';
+    passwordBuffer[sizeof(passwordBuffer) - 1] = '\0';
+    userIdBuffer[sizeof(userIdBuffer) - 1] = '\0';
+
+    const String newSsid(ssidBuffer);
+    const String newPassword(passwordBuffer);
+    const String newUserId(userIdBuffer);
+    if (newSsid.isEmpty() || newSsid.length() > 32 ||
+        newPassword.length() > 63 || newUserId.isEmpty() ||
+        newUserId.length() > 128 || deviceId.length() != 12) {
+        bleProvisionResult = 2;
+        Serial.println("[BLE] Rejected incomplete or invalid Wi-Fi credentials.");
+        publishBleStatus(true);
+        return;
+    }
+
+    JsonDocument config;
+    config["ssid"] = newSsid;
+    config["password"] = newPassword;
+    config["userId"] = newUserId;
+    String serializedConfig;
+    serializeJson(config, serializedConfig);
+    if (prefs.putString("network", serializedConfig) == 0) {
+        bleProvisionResult = 3;
+        Serial.println("[BLE] Failed to save provisioning data in NVS.");
+        publishBleStatus(true);
+        return;
+    }
+
+    wifiSsid = newSsid;
+    wifiPass = newPassword;
+    wifiUserId = newUserId;
+    powerState = false;
+    digitalWrite(HEATER_PIN, LOW);
+    WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
+    WiFi.disconnect(false, false);
+    WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
+    wifiConnectStartedAt = millis();
+    lastWifiRetry = millis();
+    lastCloudSuccess = 0;
+    bleProvisionResult = 1;
+    Serial.printf("[BLE] Saved Wi-Fi settings for SSID length=%u; connecting in background.\n",
+                  static_cast<unsigned>(wifiSsid.length()));
+    publishBleStatus(true);
+}
+
+void publishBleTelemetry() {
+    if (bleTelemetryCharacteristic == nullptr) return;
+    uint8_t frame[11] = {};
+
+    frame[0] = 1;
+    frame[1] = isfinite(currentTemp) ? 1 : 0;
+    const int16_t tmp117Centi = frame[1]
+        ? static_cast<int16_t>(constrain(lroundf(currentTemp * 100.0f),
+                                         -5000L, 9999L))
+        : -1;
+    memcpy(frame + 2, &tmp117Centi, sizeof(tmp117Centi));
+    bleTelemetryCharacteristic->setValue(frame, 4);
+    bleTelemetryCharacteristic->notify();
+
+    frame[0] = 2;
+    frame[1] = loadCellReady ? 1 : 0;
+    const int32_t raw = loadCellReady ? static_cast<int32_t>(loadCellRaw) : -1;
+    memcpy(frame + 2, &raw, sizeof(raw));
+    bleTelemetryCharacteristic->setValue(frame, 6);
+    bleTelemetryCharacteristic->notify();
+
+    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
+        frame[0] = 3;
+        frame[1] = MUX_SENSOR_FIRST_CHANNEL + index;
+        frame[2] = mlxReadings[index].ready ? 1 : 0;
+        const int16_t objectCenti = frame[2]
+            ? static_cast<int16_t>(constrain(
+                  lroundf(mlxReadings[index].objectTempC * 100.0f),
+                  -10000L, 20000L))
+            : -1;
+        const int16_t ambientCenti = frame[2]
+            ? static_cast<int16_t>(constrain(
+                  lroundf(mlxReadings[index].ambientTempC * 100.0f),
+                  -10000L, 20000L))
+            : -1;
+        memcpy(frame + 3, &objectCenti, sizeof(objectCenti));
+        memcpy(frame + 5, &ambientCenti, sizeof(ambientCenti));
+        bleTelemetryCharacteristic->setValue(frame, 7);
+        bleTelemetryCharacteristic->notify();
+
+        frame[0] = 4;
+        frame[1] = MUX_SENSOR_FIRST_CHANNEL + index;
+        frame[2] = maxReadings[index].ready ? 1 : 0;
+        const uint32_t ir = maxReadings[index].ready ? maxReadings[index].ir : 0;
+        const uint32_t red = maxReadings[index].ready ? maxReadings[index].red : 0;
+        memcpy(frame + 3, &ir, sizeof(ir));
+        memcpy(frame + 7, &red, sizeof(red));
+        bleTelemetryCharacteristic->setValue(frame, 11);
+        bleTelemetryCharacteristic->notify();
+    }
+}
+
+class BleProvisioningServerCallbacks : public BLEServerCallbacks {
+    void onConnect(BLEServer*) override {
+        Serial.println("[BLE] Client connected.");
+    }
+
+    void onDisconnect(BLEServer*) override {
+        Serial.println("[BLE] Client disconnected; restarting advertising.");
+        BLEDevice::startAdvertising();
+    }
+};
+
+class BleCredentialCallbacks : public BLECharacteristicCallbacks {
+public:
+    explicit BleCredentialCallbacks(uint8_t field) : field_(field) {}
+
+    void onWrite(BLECharacteristic* characteristic) override {
+        const String value = characteristic->getValue();
+        const size_t maxLength = field_ == 0 ? 32 : field_ == 1 ? 63 : 128;
+        if (value.length() > maxLength) {
+            Serial.println("[BLE] Rejected an oversized provisioning field.");
+            return;
+        }
+
+        portENTER_CRITICAL(&bleCredentialsMux);
+        char* destination = field_ == 0
+            ? blePendingSsid
+            : field_ == 1 ? blePendingPassword : blePendingUserId;
+        const size_t capacity = field_ == 0 ? sizeof(blePendingSsid)
+            : field_ == 1 ? sizeof(blePendingPassword)
+                          : sizeof(blePendingUserId);
+        memcpy(destination, value.c_str(), value.length());
+        destination[value.length() < capacity ? value.length() : capacity - 1] = '\0';
+        portEXIT_CRITICAL(&bleCredentialsMux);
+    }
+
+private:
+    uint8_t field_;
+};
+
+class BleCommandCallbacks : public BLECharacteristicCallbacks {
+    void onWrite(BLECharacteristic* characteristic) override {
+        const String value = characteristic->getValue();
+        if (value.length() != 1 || bleCommandQueue == nullptr) {
+            Serial.println("[BLE] Rejected an invalid command.");
+            return;
+        }
+        const uint8_t command = static_cast<uint8_t>(value[0]);
+        if (command < BLE_COMMAND_SCAN_WIFI || command > BLE_COMMAND_RETRY_WIFI ||
+            xQueueSend(bleCommandQueue, &command, 0) != pdTRUE) {
+            Serial.println("[BLE] Command queue is full or command is unknown.");
+        }
+    }
+};
+
+BleProvisioningServerCallbacks bleServerCallbacks;
+BleCredentialCallbacks bleSsidCallbacks(0);
+BleCredentialCallbacks blePasswordCallbacks(1);
+BleCredentialCallbacks bleUserIdCallbacks(2);
+BleCommandCallbacks bleCommandCallbacks;
+
+void logTelemetrySummary() {
+    Serial.printf("[SENS] TMP=");
+    if (isfinite(currentTemp)) Serial.printf("%.1fC", currentTemp);
+    else Serial.printf("--");
+    Serial.printf(" HX=");
+    if (loadCellReady) Serial.printf("%ld", loadCellRaw);
+    else Serial.printf("--");
+    Serial.printf(" MLX=");
+    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
+        if (index > 0) Serial.write(',');
+        if (mlxReadings[index].ready) {
+            Serial.printf("%.1f", mlxReadings[index].objectTempC);
+        } else {
+            Serial.write('-');
+        }
+    }
+    Serial.printf(" MAX=");
+    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
+        if (index > 0) Serial.write(',');
+        if (maxReadings[index].ready) {
+            Serial.printf("%lu/%lu",
+                          static_cast<unsigned long>(maxReadings[index].ir),
+                          static_cast<unsigned long>(maxReadings[index].red));
+        } else {
+            Serial.write('-');
+        }
+    }
+    Serial.println();
+}
+
+void startBleProvisioning() {
+    if (bleServer != nullptr) return;
+
+    const String localName = deviceId.isEmpty()
+        ? "KarunaBed"
+        : "KarunaBed-" + deviceId.substring(6);
+    if (!BLEDevice::init(localName)) {
+        Serial.println("[BLE] Bluetooth stack initialization failed.");
+        return;
+    }
+    bleStackInitialized = true;
+    BLEDevice::setMTU(256);
+    static BLESecurity security;
+    security.setAuthenticationMode(true, false, true);
+    security.setCapability(ESP_IO_CAP_NONE);
+    security.setKeySize(16);
+    security.setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
+
+    bleServer = BLEDevice::createServer();
+    if (bleServer == nullptr) {
+        Serial.println("[BLE] Could not create the GATT server.");
+        return;
+    }
+    bleServer->setCallbacks(&bleServerCallbacks);
+    // The full characteristic and descriptor table exceeds the default 15 handles.
+    BLEService* service =
+        bleServer->createService(BLEUUID(BLE_SERVICE_UUID), 32);
+    if (service == nullptr) {
+        Serial.println("[BLE] Could not create the commissioning service.");
+        bleServer = nullptr;
+        return;
+    }
+
+    BLECharacteristic* identity = service->createCharacteristic(
+        BLE_DEVICE_ID_UUID, BLECharacteristic::PROPERTY_READ);
+    identity->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED);
+    identity->setValue(deviceId);
+    BLECharacteristic* protocol = service->createCharacteristic(
+        BLE_PROTOCOL_UUID, BLECharacteristic::PROPERTY_READ);
+    protocol->setAccessPermissions(ESP_GATT_PERM_READ_ENCRYPTED);
+    const uint8_t version = BLE_PROTOCOL_VERSION;
+    protocol->setValue(&version, sizeof(version));
+
+    bleStatusCharacteristic = service->createCharacteristic(
+        BLE_STATUS_UUID,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY);
+    bleStatusCharacteristic->setAccessPermissions(
+        ESP_GATT_PERM_READ_ENCRYPTED);
+    BLE2902* statusSubscription = new BLE2902();
+    statusSubscription->setAccessPermissions(
+        ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
+    bleStatusCharacteristic->addDescriptor(statusSubscription);
+    bleNetworksCharacteristic = service->createCharacteristic(
+        BLE_NETWORKS_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+    BLE2902* networksSubscription = new BLE2902();
+    networksSubscription->setAccessPermissions(
+        ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
+    bleNetworksCharacteristic->addDescriptor(networksSubscription);
+    bleTelemetryCharacteristic = service->createCharacteristic(
+        BLE_TELEMETRY_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+    BLE2902* telemetrySubscription = new BLE2902();
+    telemetrySubscription->setAccessPermissions(
+        ESP_GATT_PERM_READ_ENCRYPTED | ESP_GATT_PERM_WRITE_ENCRYPTED);
+    bleTelemetryCharacteristic->addDescriptor(telemetrySubscription);
+
+    BLECharacteristic* command = service->createCharacteristic(
+        BLE_COMMAND_UUID, BLECharacteristic::PROPERTY_WRITE);
+    command->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+    command->setCallbacks(&bleCommandCallbacks);
+    BLECharacteristic* ssid = service->createCharacteristic(
+        BLE_SSID_UUID, BLECharacteristic::PROPERTY_WRITE);
+    ssid->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+    ssid->setCallbacks(&bleSsidCallbacks);
+    BLECharacteristic* password = service->createCharacteristic(
+        BLE_PASSWORD_UUID, BLECharacteristic::PROPERTY_WRITE);
+    password->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+    password->setCallbacks(&blePasswordCallbacks);
+    BLECharacteristic* userId = service->createCharacteristic(
+        BLE_USER_ID_UUID, BLECharacteristic::PROPERTY_WRITE);
+    userId->setAccessPermissions(ESP_GATT_PERM_WRITE_ENCRYPTED);
+    userId->setCallbacks(&bleUserIdCallbacks);
+
+    service->start();
+    BLEAdvertising* advertising = BLEDevice::getAdvertising();
+    if (advertising == nullptr) {
+        Serial.println("[BLE] Could not create the advertising instance.");
+        return;
+    }
+    advertising->addServiceUUID(BLE_SERVICE_UUID);
+    advertising->setScanResponse(true);
+    advertising->setMinPreferred(0x06);
+    bleCommandQueue = xQueueCreate(4, sizeof(uint8_t));
+    if (bleCommandQueue == nullptr) {
+        Serial.println("[BLE] Failed to create the command queue.");
+        return;
+    }
+    BLEDevice::startAdvertising();
+
+    Serial.printf("[BLE] Advertising commissioning service; device ID=%s protocol=%u.\n",
+                  deviceId.isEmpty() ? "unavailable" : deviceId.c_str(),
+                  BLE_PROTOCOL_VERSION);
+    publishBleStatus(true);
+}
+
+void stopBleProvisioning() {
+    if (!bleStackInitialized) return;
+
+    if (bleCommandQueue != nullptr) {
+        vQueueDelete(bleCommandQueue);
+        bleCommandQueue = nullptr;
+    }
+    BLEDevice::deinit(false);
+    bleStackInitialized = false;
+    bleServer = nullptr;
+    bleStatusCharacteristic = nullptr;
+    bleNetworksCharacteristic = nullptr;
+    bleTelemetryCharacteristic = nullptr;
+    bleWifiScanStarted = false;
+    memset(lastBleStatus, 0xFF, sizeof(lastBleStatus));
+    Serial.printf("[BLE] Paused for cloud sync; heap=%uK max=%uK.\n",
+                  static_cast<unsigned>(ESP.getFreeHeap() / 1024),
+                  static_cast<unsigned>(ESP.getMaxAllocHeap() / 1024));
+}
 
 // ===================== I2C PRESENCE =====================
 bool devicePresent(TwoWire &bus, uint8_t address) {
@@ -284,9 +819,12 @@ void test_mux_sensors() {
 
 // ===================== WIFI =====================
 void connectWiFi() {
-    if (wifiSsid.isEmpty()) {
-        Serial.println("[WIFI] No stored credentials — starting AP mode.");
-        startAPMode();
+    if (wifiSsid.isEmpty() || wifiUserId.isEmpty()) {
+        commissioningMode = true;
+        WiFi.mode(WIFI_STA);
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false, true);
+        Serial.println("[WIFI] Credentials unavailable; waiting for BLE commissioning.");
         return;
     }
 
@@ -294,184 +832,9 @@ void connectWiFi() {
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
     WiFi.begin(wifiSsid.c_str(), wifiPass.c_str());
-
-    uint32_t start = millis();
-    while (WiFi.status() != WL_CONNECTED && millis() - start < 15000 &&
-           !apMode) {
-        waitWithButton(300);
-        Serial.print(".");
-    }
-
-    if (apMode) return;
-
-    if (WiFi.status() == WL_CONNECTED) {
-        Serial.printf("\n[WIFI] Connected. IP: %s\n",
-                      WiFi.localIP().toString().c_str());
-        apMode = false;
-        wifiConnectedSince = 0;
-    } else {
-        Serial.printf("\n[WIFI] Connection failed (status=%d). Starting setup AP.\n",
-                      static_cast<int>(WiFi.status()));
-        powerState = false;
-        digitalWrite(HEATER_PIN, LOW);
-        startAPMode("wifi_connection_failed");
-    }
-}
-
-// ===================== AP MODE + WEB UI =====================
-void handleRoot() {
-    Serial.printf("[SETUP] GET / from %s; status=%s; provisioned=%s\n",
-                  apServer.client().remoteIP().toString().c_str(),
-                  apReason.c_str(),
-                  (!wifiSsid.isEmpty() && !wifiUserId.isEmpty()) ? "yes" : "no");
-    JsonDocument doc;
-    doc["deviceId"] = deviceId;
-    doc["macAddress"] = deviceId;
-    doc["apName"] = apName;
-    doc["status"] = apReason;
-    doc["provisioned"] = !wifiSsid.isEmpty() && !wifiUserId.isEmpty();
-    doc["sensorReady"] = tmp117_found;
-    doc["identityReady"] = deviceId.length() == 12;
-    doc["protocolVersion"] = 1;
-    String body;
-    serializeJson(doc, body);
-    apServer.send(200, "application/json", body);
-}
-
-void handleSave() {
-    handleProvision();
-}
-
-void startAPMode(const char* reason) {
-    apMode = true;
-    const String requestedReason = reason;
-    apReason = requestedReason;
-    Serial.printf("[AP] Starting provisioning AP (reason=%s).\n", apReason.c_str());
-    wifiConnectedSince = 0;
-    digitalWrite(HEATER_PIN, LOW);
-    powerState = false;
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.setAutoReconnect(true);
-    const String suffix = deviceId.length() == 12
-        ? deviceId.substring(6)
-        : String("SETUP");
-    apName = "karuna_luxe_" + suffix;
-    if (!WiFi.softAP(apName.c_str())) {
-        Serial.println("[AP] Failed to start the provisioning access point.");
-        return;
-    }
-    Serial.printf("[AP] Started. Connect to '%s'. IP: ", apName.c_str());
-    Serial.println(WiFi.softAPIP());
-
-    if (!apServerStarted) {
-        apServer.on("/", handleRoot);
-        apServer.on("/scan", HTTP_GET, handleScan);
-        apServer.on("/provision", HTTP_POST, handleProvision);
-        apServer.on("/save", HTTP_POST, handleSave);
-        apServer.begin();
-        apServerStarted = true;
-    }
-}
-
-void handleScan() {
-    Serial.printf("[SETUP] GET /scan from %s.\n",
-                  apServer.client().remoteIP().toString().c_str());
-    const int count = WiFi.scanNetworks(false, true);
-    if (count < 0) {
-        Serial.printf("[SETUP] Wi-Fi scan failed (code=%d).\n", count);
-        WiFi.scanDelete();
-        apServer.send(503, "application/json",
-                      "{\"error\":\"Wi-Fi scan failed; retry the scan\"}");
-        return;
-    }
-    JsonDocument doc;
-    JsonArray networks = doc["networks"].to<JsonArray>();
-    for (int i = 0; i < count; i++) {
-        JsonObject network = networks.add<JsonObject>();
-        network["ssid"] = WiFi.SSID(i);
-        network["rssi"] = WiFi.RSSI(i);
-        network["secure"] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
-    }
-    WiFi.scanDelete();
-    String body;
-    serializeJson(doc, body);
-    Serial.printf("[SETUP] Wi-Fi scan complete; %d network(s) found.\n", count);
-    apServer.send(200, "application/json", body);
-}
-
-void handleProvision() {
-    Serial.printf("[PROVISION] POST /provision from %s.\n",
-                  apServer.client().remoteIP().toString().c_str());
-    if (!apServer.hasArg("plain")) {
-        Serial.println("[PROVISION] Rejected: request body is missing.");
-        apServer.send(400, "application/json",
-                      "{\"error\":\"JSON request body required\"}");
-        return;
-    }
-    if (apServer.arg("plain").length() > MAX_PROVISION_BODY_BYTES) {
-        Serial.println("[PROVISION] Rejected: request body is too large.");
-        apServer.send(413, "application/json",
-                      "{\"error\":\"Request body is too large\"}");
-        return;
-    }
-
-    JsonDocument request;
-    if (deserializeJson(request, apServer.arg("plain"))) {
-        Serial.println("[PROVISION] Rejected: invalid JSON.");
-        apServer.send(400, "application/json",
-                      "{\"error\":\"Invalid JSON\"}");
-        return;
-    }
-    if (!request["ssid"].is<const char*>() ||
-        !request["password"].is<const char*>() ||
-        !request["userId"].is<const char*>()) {
-        Serial.println("[PROVISION] Rejected: expected string credentials.");
-        apServer.send(400, "application/json",
-                      "{\"error\":\"ssid, password, and userId must be strings\"}");
-        return;
-    }
-    if (deviceId.length() != 12) {
-        Serial.println("[PROVISION] Rejected: device identity unavailable.");
-        apServer.send(503, "application/json",
-                      "{\"error\":\"Device identity unavailable; restart the bed and retry\"}");
-        return;
-    }
-
-    const String newSsid = request["ssid"] | "";
-    const String newPass = request["password"] | "";
-    const String newUserId = request["userId"] | "";
-    if (newSsid.isEmpty() || newSsid.length() > 32 ||
-        newPass.length() > 63 || newUserId.isEmpty() ||
-        newUserId.length() > 128) {
-        Serial.println("[PROVISION] Rejected: credential length is invalid.");
-        apServer.send(400, "application/json",
-                      "{\"error\":\"Invalid ssid, password, or userId length\"}");
-        return;
-    }
-
-    JsonDocument config;
-    config["ssid"] = newSsid;
-    config["password"] = newPass;
-    config["userId"] = newUserId;
-    String serializedConfig;
-    serializeJson(config, serializedConfig);
-    if (prefs.putString("network", serializedConfig) == 0) {
-        Serial.println("[PROVISION] Failed to save credentials in NVS.");
-        apServer.send(500, "application/json",
-                      "{\"error\":\"Unable to save provisioning data\"}");
-        return;
-    }
-    wifiSsid = newSsid;
-    wifiPass = newPass;
-    wifiUserId = newUserId;
-
-    apServer.send(202, "application/json",
-                  "{\"status\":\"saved\",\"restartInMs\":1500}");
-    provisioningRestartAt = millis() + 1500;
-    provisioningRestartPending = true;
-    Serial.printf("[PROVISION] Credentials saved (SSID length=%u, account ID length=%u); restart scheduled.\n",
-                  static_cast<unsigned>(newSsid.length()),
-                  static_cast<unsigned>(newUserId.length()));
+    wifiConnectStartedAt = millis();
+    lastWifiRetry = millis();
+    Serial.println("[WIFI] Connection started in background.");
 }
 
 String getDeviceId() {
@@ -769,63 +1132,14 @@ bool ensureSystemTime() {
     return false;
 }
 
-void syncCloud() {
-    static uint32_t lastUnavailableLog = 0;
-    const bool missingEndpoint = strlen(CLOUDBASE_SYNC_URL) == 0;
-    const bool missingApiKey = strlen(DEVICE_SYNC_API_KEY) == 0;
-    const bool disconnected = WiFi.status() != WL_CONNECTED;
-    const bool missingAccount = wifiUserId.isEmpty();
-    if (missingEndpoint || missingApiKey || disconnected || missingAccount) {
-        if (millis() - lastUnavailableLog >= 15000) {
-            Serial.printf("[SYNC] Not ready: endpoint=%s apiKey=%s wifi=%d account=%s.\n",
-                          missingEndpoint ? "missing" : "set",
-                          missingApiKey ? "missing" : "set",
-                          static_cast<int>(WiFi.status()),
-                          missingAccount ? "missing" : "set");
-            lastUnavailableLog = millis();
-        }
-        return;
-    }
+void recordCloudSyncFailure() {
+    if (cloudSyncFailures < 4) ++cloudSyncFailures;
+    const uint32_t retryDelay =
+        SYNC_INTERVAL_MS * (1UL << cloudSyncFailures);
+    cloudSyncIntervalMs = retryDelay < 15000 ? retryDelay : 15000;
+}
 
-    if (!ensureSystemTime()) return;
-
-    Serial.printf("[TELEMETRY] TMP117=%s",
-                  isfinite(currentTemp) ? "ready" : "unavailable");
-    if (isfinite(currentTemp)) Serial.printf(" %.2f C", currentTemp);
-    Serial.printf("; HX711=%s", loadCellReady ? "ready" : "unavailable");
-    if (loadCellReady) Serial.printf(" raw=%ld", loadCellRaw);
-    for (uint8_t index = 0; index < MUX_SENSOR_CHANNEL_COUNT; ++index) {
-        const uint8_t channel = MUX_SENSOR_FIRST_CHANNEL + index;
-        if (mlxReadings[index].ready) {
-            Serial.printf("; MLX ch%u obj=%.2f C amb=%.2f C",
-                          channel,
-                          mlxReadings[index].objectTempC,
-                          mlxReadings[index].ambientTempC);
-        }
-        if (maxReadings[index].ready) {
-            Serial.printf("; MAX ch%u IR=%lu RED=%lu",
-                          channel,
-                          static_cast<unsigned long>(maxReadings[index].ir),
-                          static_cast<unsigned long>(maxReadings[index].red));
-        }
-    }
-    Serial.println();
-
-    WiFiClientSecure client;
-    const char* caCertificate = strlen(CLOUDBASE_CA_CERT) > 0
-        ? CLOUDBASE_CA_CERT
-        : CLOUDBASE_DEFAULT_ROOT_CA;
-    client.setCACert(caCertificate);
-
-    HTTPClient http;
-    http.setTimeout(4000);
-    if (!http.begin(client, CLOUDBASE_SYNC_URL)) {
-        Serial.println("[SYNC] Unable to open CloudBase endpoint.");
-        return;
-    }
-    http.addHeader("Content-Type", "application/json");
-    http.addHeader("x-api-key", DEVICE_SYNC_API_KEY);
-
+bool buildTelemetryPayload(char* payload, size_t capacity, size_t& length) {
     JsonDocument request;
     request["deviceId"] = deviceId;
     request["userId"] = wifiUserId;
@@ -875,41 +1189,142 @@ void syncCloud() {
             max["red"] = nullptr;
         }
     }
-    String payload;
-    serializeJson(request, payload);
 
-    const int status = http.POST(payload);
+    const size_t requiredLength = measureJson(request);
+    if (requiredLength >= capacity) {
+        Serial.printf("[SYNC] Telemetry payload too large (%u bytes).\n",
+                      static_cast<unsigned>(requiredLength));
+        return false;
+    }
+    length = serializeJson(request, payload, capacity);
+    if (length == 0) {
+        Serial.println("[SYNC] Could not serialize telemetry payload.");
+        return false;
+    }
+    return true;
+}
+
+void syncCloud() {
+    static uint32_t lastUnavailableLog = 0;
+    const bool missingEndpoint = strlen(CLOUDBASE_SYNC_URL) == 0;
+    const bool missingApiKey = strlen(DEVICE_SYNC_API_KEY) == 0;
+    const bool disconnected = WiFi.status() != WL_CONNECTED;
+    const bool missingAccount = wifiUserId.isEmpty();
+    if (missingEndpoint || missingApiKey || disconnected || missingAccount) {
+        if (millis() - lastUnavailableLog >= 15000) {
+            Serial.printf("[SYNC] Not ready: endpoint=%s apiKey=%s wifi=%d account=%s.\n",
+                          missingEndpoint ? "missing" : "set",
+                          missingApiKey ? "missing" : "set",
+                          static_cast<int>(WiFi.status()),
+                          missingAccount ? "missing" : "set");
+            lastUnavailableLog = millis();
+        }
+        return;
+    }
+
+    if (!ensureSystemTime()) return;
+
+    static char payload[1536];
+    size_t payloadLength = 0;
+    if (!buildTelemetryPayload(payload, sizeof(payload), payloadLength)) {
+        recordCloudSyncFailure();
+        return;
+    }
+
+    WiFiClientSecure client;
+    const char* caCertificate = strlen(CLOUDBASE_CA_CERT) > 0
+        ? CLOUDBASE_CA_CERT
+        : CLOUDBASE_DEFAULT_ROOT_CA;
+    client.setCACert(caCertificate);
+    const uint32_t freeHeapBeforeRequest = ESP.getFreeHeap();
+    const uint32_t largestBlockBeforeRequest = ESP.getMaxAllocHeap();
+
+    HTTPClient http;
+    http.setTimeout(8000);
+    http.setReuse(false);
+    if (!http.begin(client, CLOUDBASE_SYNC_URL)) {
+        Serial.println("[SYNC] Unable to open CloudBase endpoint.");
+        recordCloudSyncFailure();
+        return;
+    }
+    http.addHeader("Content-Type", "application/json");
+    http.addHeader("x-api-key", DEVICE_SYNC_API_KEY);
+
+    const int status = http.POST(
+        reinterpret_cast<uint8_t*>(payload), payloadLength);
     if (status >= 200 && status < 300) {
-        JsonDocument response;
-        if (!deserializeJson(response, http.getString())) {
-            const String responseDeviceId = response["deviceId"] | "";
-            JsonObject desired = response["desired"];
-            const bool validDesired =
-                desired["powerState"].is<bool>() &&
-                (desired["targetTemp"].is<float>() ||
-                 desired["targetTemp"].is<int>()) &&
-                (desired["mode"] == "auto" || desired["mode"] == "heat" ||
-                 desired["mode"] == "cool");
-            if (responseDeviceId == deviceId && validDesired) {
-                applyDesiredState(desired);
-                lastCloudSuccess = millis();
-                Serial.printf("[SYNC] Cloud update OK; desired heater=%s target=%.1f C mode=%s.\n",
-                              powerState ? "on" : "off",
-                              targetTemp,
-                              mode.c_str());
+        char responseBody[513] = {};
+        FixedCapacityStream responseStream(responseBody, sizeof(responseBody) - 1);
+        const int responseRead = http.writeToStream(&responseStream);
+        if (responseRead < 0 || responseStream.overflowed()) {
+            if (responseStream.overflowed()) {
+                Serial.printf("[SYNC] Response exceeds %u-byte limit.\n",
+                              static_cast<unsigned>(sizeof(responseBody) - 1));
             } else {
-                Serial.printf("[SYNC] Ignoring invalid command response (HTTP %d).\n",
-                              status);
+                Serial.printf("[SYNC] Could not read response body (HTTP %d, code=%d).\n",
+                              status, responseRead);
             }
+            recordCloudSyncFailure();
         } else {
-            Serial.printf("[SYNC] Invalid JSON response (HTTP %d).\n", status);
+            responseBody[responseStream.length()] = '\0';
+            JsonDocument response;
+            const DeserializationError parseError =
+                deserializeJson(response, responseBody, responseStream.length());
+            if (!parseError) {
+                const char* responseDeviceId = response["deviceId"] | "";
+                JsonObject desired = response["desired"];
+                const bool validDesired =
+                    desired["powerState"].is<bool>() &&
+                    (desired["targetTemp"].is<float>() ||
+                     desired["targetTemp"].is<int>()) &&
+                    (desired["mode"] == "auto" || desired["mode"] == "heat" ||
+                     desired["mode"] == "cool");
+                if (strcmp(responseDeviceId, deviceId.c_str()) == 0 &&
+                    validDesired) {
+                    applyDesiredState(desired);
+                    lastCloudSuccess = millis();
+                    cloudSyncFailures = 0;
+                    cloudSyncIntervalMs = SYNC_INTERVAL_MS;
+                    Serial.printf("[SYNC] OK (HTTP %d); heater=%s target=%.1fC mode=%s.\n",
+                                  status,
+                                  powerState ? "on" : "off",
+                                  targetTemp,
+                                  mode.c_str());
+                } else {
+                    Serial.printf("[SYNC] Ignored invalid command (HTTP %d).\n",
+                                  status);
+                    recordCloudSyncFailure();
+                }
+            } else {
+                Serial.printf("[SYNC] Invalid JSON (HTTP %d, %u bytes: %s).\n",
+                              status,
+                              static_cast<unsigned>(responseStream.length()),
+                              parseError.c_str());
+                recordCloudSyncFailure();
+            }
         }
     } else {
-        Serial.printf("[SYNC] HTTP/TLS request failed (status=%d): %s\n",
-                      status,
-                      http.errorToString(status).c_str());
+        char tlsError[128] = {};
+        const int tlsErrorCode = client.lastError(tlsError, sizeof(tlsError));
+        http.end();
+        client.stop();
+        if (tlsErrorCode == -32512) {
+            Serial.printf("[SYNC] TLS memory failure; before free/max=%u/%uK, after=%u/%uK.\n",
+                          static_cast<unsigned>(freeHeapBeforeRequest / 1024),
+                          static_cast<unsigned>(largestBlockBeforeRequest / 1024),
+                          static_cast<unsigned>(ESP.getFreeHeap() / 1024),
+                          static_cast<unsigned>(ESP.getMaxAllocHeap() / 1024));
+        } else if (tlsErrorCode != 0) {
+            Serial.printf("[SYNC] HTTP %d; TLS %d: %s.\n",
+                          status, tlsErrorCode, tlsError);
+        } else {
+            Serial.printf("[SYNC] HTTP request failed (status=%d).\n", status);
+        }
+        recordCloudSyncFailure();
+        return;
     }
     http.end();
+    client.stop();
 }
 
 // ===================== BOOT BUTTON =====================
@@ -940,15 +1355,23 @@ void handleBootButton() {
     if (pressed && btnWasPressed && !longPressHandled) {
         if (millis() - btnPressStart >= LONG_PRESS_MS) {
             longPressHandled = true;
-            Serial.println("[BOOT] Long press detected — clearing Wi-Fi credentials and entering AP mode");
+            Serial.println("[BOOT] Long press detected — clearing Wi-Fi credentials and enabling BLE commissioning");
             prefs.remove("network");
             prefs.remove("ssid");
             prefs.remove("pass");
             prefs.remove("userId");
+            WiFi.setAutoReconnect(false);
+            WiFi.disconnect(false, true);
             wifiSsid = "";
             wifiPass = "";
             wifiUserId = "";
-            startAPMode("setup_required");
+            wifiConnectStartedAt = 0;
+            lastCloudSuccess = 0;
+            powerState = false;
+            digitalWrite(HEATER_PIN, LOW);
+            commissioningMode = true;
+            startBleProvisioning();
+            Serial.println("[BLE] Commissioning enabled; waiting for the app.");
         }
     }
 
@@ -966,12 +1389,11 @@ void handleBootButton() {
 }
 
 // ===================== NON-BLOCKING WAIT =====================
-// Polls the boot button and serves the AP web UI during any delay.
+// Polls the boot button during any delay.
 void waitWithButton(uint32_t ms) {
     uint32_t start = millis();
     while (millis() - start < ms) {
         handleBootButton();
-        if (apMode) apServer.handleClient();
         delay(20);
     }
 }
@@ -1026,6 +1448,7 @@ void setup() {
     }
     WiFi.mode(WIFI_STA);
     deviceId = getDeviceId();
+    commissioningMode = wifiSsid.isEmpty() || wifiUserId.isEmpty();
     if (!deviceId.isEmpty()) {
         Serial.printf("[DEVICE] Station MAC / device ID: %s\n", deviceId.c_str());
     }
@@ -1039,6 +1462,8 @@ void setup() {
     digitalWrite(LED_PIN,     LOW);
     digitalWrite(HEATER_PIN,  LOW);
     digitalWrite(MUX_RST_PIN, HIGH);
+
+    if (commissioningMode) startBleProvisioning();
 
     reset_mux();
 
@@ -1083,18 +1508,16 @@ void setup() {
     otaConfig.firebaseAuthToken         = "";
 
     // ---- WiFi ----
-    if (wifiSsid.isEmpty() || wifiUserId.isEmpty()) {
-        startAPMode();
-    } else {
-        connectWiFi();
-    }
+    connectWiFi();
 
-    // ---- OTA check on boot (skipped if we're in AP mode) ----
-    if (!apMode) {
+    // ---- OTA check on boot ----
+    if (WiFi.status() == WL_CONNECTED) {
 #if ENABLE_LEGACY_OTA
         Serial.println("[OTA] Boot check...");
         check_ota(otaConfig);
 #endif
+    } else {
+        Serial.println("[OTA] Boot check skipped; Wi-Fi is not connected.");
     }
     lastOtaCheck = millis();
 
@@ -1103,80 +1526,23 @@ void setup() {
 
 // ===================== LOOP =====================
 void loop() {
+    static bool wasWifiConnected = false;
+    static uint32_t wifiConnectedAt = 0;
+
     // 1. Boot button handling (highest priority)
     handleBootButton();
+    processBleCommands();
+    processBleWifiScan();
 
-    if (provisioningRestartPending &&
-        static_cast<int32_t>(millis() - provisioningRestartAt) >= 0) {
-        Serial.println("[PROVISION] Restarting to apply saved Wi-Fi settings.");
-        ESP.restart();
-    }
-
-    // 2. If in AP mode, just serve the web UI and skip diagnostics.
-    if (apMode) {
-        if (!wifiSsid.isEmpty() && WiFi.status() == WL_CONNECTED) {
-            if (wifiConnectedSince == 0) {
-                wifiConnectedSince = millis();
-                Serial.println("[WIFI] Saved network recovered; keeping setup AP available briefly.");
-            }
-            if (WiFi.softAPgetStationNum() == 0 &&
-                millis() - wifiConnectedSince >= WIFI_AP_RECOVERY_GRACE_MS) {
-                Serial.println("[WIFI] Network stable and no setup client is connected; closing recovery AP.");
-                apServer.stop();
-                apServerStarted = false;
-                WiFi.softAPdisconnect(true);
-                WiFi.mode(WIFI_STA);
-                apMode = false;
-                apReason = "connected";
-                lastCloudSuccess = 0;
-                lastSync = 0;
-                wifiDisconnectedAt = 0;
-                wifiConnectedSince = 0;
-            } else {
-                if (WiFi.softAPgetStationNum() > 0) {
-                    wifiConnectedSince = millis();
-                }
-                apServer.handleClient();
-                waitWithButton(50);
-                return;
-            }
-        } else {
-            wifiConnectedSince = 0;
-            if (!apServerStarted &&
-                millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL_MS) {
-                startAPMode(apReason.c_str());
-                lastWifiRetry = millis();
-            }
-            if (!wifiSsid.isEmpty() &&
-                millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL_MS) {
-                Serial.println("[WIFI] Retrying saved home network while setup AP stays available.");
-                WiFi.reconnect();
-                lastWifiRetry = millis();
-            }
-            apServer.handleClient();
-            waitWithButton(50);
-            return;
-        }
-    }
-
-    if (apMode) {
-        apServer.handleClient();
-        waitWithButton(50);
-        return;
-    }
-
-    // 3. Periodic OTA check (non-blocking interval)
-#if ENABLE_LEGACY_OTA
-    if (millis() - lastOtaCheck >= OTA_CHECK_MS) {
-        check_ota(otaConfig);
-        lastOtaCheck = millis();
-    }
-#endif
-
-    // 4. Hardware diagnostics
+    // Sample sensors while commissioning is active so BLE diagnostics stay useful offline.
     if (millis() - lastSensorRead >= 1000) {
         readTelemetry();
         lastSensorRead = millis();
+        publishBleTelemetry();
+    }
+    if (millis() - lastSensorLog >= 15000) {
+        logTelemetrySummary();
+        lastSensorLog = millis();
     }
     if (!tmp117_found &&
         millis() - lastTmp117Retry >= TMP117_RETRY_INTERVAL_MS) {
@@ -1184,28 +1550,62 @@ void loop() {
         if (!secondaryI2cReady) restartSecondaryI2c();
         tmp117_found = initializeTmp117();
     }
-    if (WiFi.status() != WL_CONNECTED ||
+    publishBleStatus();
+    const bool wifiConnected = WiFi.status() == WL_CONNECTED;
+    if (wifiConnected && !wasWifiConnected) {
+        wifiConnectedAt = millis();
+    } else if (!wifiConnected) {
+        wifiConnectedAt = 0;
+    }
+    wasWifiConnected = wifiConnected;
+
+    // 3. Periodic OTA check (non-blocking interval)
+#if ENABLE_LEGACY_OTA
+    if (WiFi.status() == WL_CONNECTED &&
+        millis() - lastOtaCheck >= OTA_CHECK_MS) {
+        check_ota(otaConfig);
+        lastOtaCheck = millis();
+    }
+#endif
+
+    // 4. Keep reconnects independent of BLE and sensor reads.
+    if (wifiConnected && commissioningMode &&
+        !wifiSsid.isEmpty() && !wifiUserId.isEmpty()) {
+        commissioningMode = false;
+        Serial.println("[WIFI] Connected; BLE status remains available briefly.");
+    }
+    if (!wifiConnected ||
         (lastCloudSuccess != 0 &&
          millis() - lastCloudSuccess > COMMAND_TIMEOUT_MS)) {
         powerState = false;
     }
-    if (WiFi.status() != WL_CONNECTED) {
-        if (wifiDisconnectedAt == 0) wifiDisconnectedAt = millis();
-        if (millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL_MS) {
+    if (!wifiConnected) {
+        if (commissioningMode ||
+            wifiConnectStartedAt == 0 ||
+            millis() - wifiConnectStartedAt >= WIFI_RETRY_INTERVAL_MS) {
+            startBleProvisioning();
+        }
+        if (!wifiSsid.isEmpty() && !wifiUserId.isEmpty() &&
+            millis() - lastWifiRetry >= WIFI_RETRY_INTERVAL_MS) {
             WiFi.reconnect();
             lastWifiRetry = millis();
-        }
-        if (!wifiSsid.isEmpty() &&
-            millis() - wifiDisconnectedAt >= WIFI_LOSS_AP_TIMEOUT_MS) {
-            Serial.println("[WIFI] Network unavailable; starting recovery AP.");
-            startAPMode("wifi_connection_lost");
+            wifiConnectStartedAt = millis();
         }
     } else {
-        wifiDisconnectedAt = 0;
         lastWifiRetry = 0;
+        if (bleServer != nullptr && !commissioningMode &&
+            wifiConnectedAt != 0 &&
+            millis() - wifiConnectedAt >= BLE_WIFI_STATUS_GRACE_MS) {
+            stopBleProvisioning();
+        }
     }
     updateHeaterOutput();
-    if (millis() - lastSync >= SYNC_INTERVAL_MS) {
+    const bool bleStatusGraceActive =
+        wifiConnected && bleServer != nullptr && !commissioningMode &&
+        wifiConnectedAt != 0 &&
+        millis() - wifiConnectedAt < BLE_WIFI_STATUS_GRACE_MS;
+    if (!bleStatusGraceActive &&
+        millis() - lastSync >= cloudSyncIntervalMs) {
         syncCloud();
         lastSync = millis();
     }
