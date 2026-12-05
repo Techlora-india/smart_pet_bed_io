@@ -10,7 +10,7 @@ sys.path.insert(0, str(project_dir / "tools"))
 from partition_layout import validate_repository_layouts
 
 
-if env["PIOENV"] == "esp32dev_bridge":
+if env["PIOENV"] in {"esp32dev_bridge", "esp32dev_migration"}:
     build_dir = Path(env.subst("$BUILD_DIR"))
     framework_dir = env.PioPlatform().get_package_dir(
         "framework-arduinoespressif32"

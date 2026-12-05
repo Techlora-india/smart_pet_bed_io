@@ -10,7 +10,6 @@
 #include <esp_mac.h>
 #include <esp_ota_ops.h>
 #include <esp_partition.h>
-#include <esp_rom_spiflash.h>
 #include <mbedtls/sha256.h>
 #include <time.h>
 
@@ -22,9 +21,6 @@ namespace {
 constexpr uint32_t kFlash4MbBytes = 0x400000;
 constexpr uint32_t kPartitionTableOffset = 0x8000;
 constexpr uint32_t kPartitionTableBytes = 0x1000;
-constexpr uint32_t kFlashSectorBytes = 0x1000;
-constexpr uint32_t kPartitionTableSector =
-    kPartitionTableOffset / kFlashSectorBytes;
 constexpr uint32_t kOta0Offset = 0x10000;
 constexpr uint32_t kLegacyOtaSlotBytes = 0x140000;
 constexpr uint32_t kWifiStableMs = 30000;
@@ -36,12 +32,13 @@ constexpr uint8_t kMigrationTargetTableReady = 2;
 constexpr char kBridgeFirmwareUrl[] =
     "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/releases/bridge_firmware.bin";
 constexpr char kTargetFirmwareUrl[] =
-    "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/releases/firmware.bin";
+    "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/releases/prod_firmware_v5.bin";
 constexpr char kTargetChecksumUrl[] =
     "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/releases/firmware.bin.sha256";
 
 alignas(4) uint8_t gCurrentPartitionTable[kPartitionTableBytes];
 alignas(4) uint8_t gPreviousPartitionTable[kPartitionTableBytes];
+alignas(4) uint8_t gPartitionTableWriteBuffer[kPartitionTableBytes];
 Preferences gWifiPreferences;
 Preferences gMigrationPreferences;
 String gWifiSsid;
@@ -57,27 +54,43 @@ bool readPartitionTable(uint8_t* output) {
 }
 
 bool writePartitionTableImage(const uint8_t* image) {
-  const esp_rom_spiflash_result_t eraseResult =
-      esp_rom_spiflash_erase_sector(kPartitionTableSector);
-  if (eraseResult != ESP_ROM_SPIFLASH_RESULT_OK) {
-    Serial.printf("[MIG] Partition-table erase failed (ROM result=%d).\n",
-                  static_cast<int>(eraseResult));
+  memcpy(gPartitionTableWriteBuffer, image, kPartitionTableBytes);
+  if (esp_flash_default_chip == nullptr ||
+      esp_flash_default_chip->os_func == nullptr) {
+    Serial.println("[MIG] Flash driver is unavailable; table unchanged.");
     return false;
   }
 
-  const esp_rom_spiflash_result_t writeResult =
-      esp_rom_spiflash_write(
-          kPartitionTableOffset,
-          reinterpret_cast<const uint32_t*>(image),
-          static_cast<int32_t>(kPartitionTableBytes));
-  if (writeResult != ESP_ROM_SPIFLASH_RESULT_OK) {
-    Serial.printf("[MIG] Partition-table write failed (ROM result=%d).\n",
-                  static_cast<int>(writeResult));
+  esp_flash_t tableChip = *esp_flash_default_chip;
+  esp_flash_os_functions_t tableOs = *tableChip.os_func;
+  // Bypass only the generic protected-region check for this fixed, validated table sector.
+  tableOs.region_protected = nullptr;
+  tableChip.os_func = &tableOs;
+
+  Serial.println("[MIG] Erasing partition-table sector 8.");
+  Serial.flush();
+  const esp_err_t eraseResult = esp_flash_erase_region(
+      &tableChip, kPartitionTableOffset, kPartitionTableBytes);
+  if (eraseResult != ESP_OK) {
+    Serial.printf("[MIG] Partition-table erase failed (error=0x%x).\n",
+                  static_cast<unsigned int>(eraseResult));
     return false;
   }
 
+  Serial.println("[MIG] Writing partition-table image.");
+  const esp_err_t writeResult = esp_flash_write(
+      &tableChip, gPartitionTableWriteBuffer, kPartitionTableOffset,
+      kPartitionTableBytes);
+  if (writeResult != ESP_OK) {
+    Serial.printf("[MIG] Partition-table write failed (error=0x%x).\n",
+                  static_cast<unsigned int>(writeResult));
+    return false;
+  }
+
+  Serial.println("[MIG] Verifying partition-table read-back.");
   if (!readPartitionTable(gCurrentPartitionTable) ||
-      memcmp(gCurrentPartitionTable, image, kPartitionTableBytes) != 0) {
+      memcmp(gCurrentPartitionTable, gPartitionTableWriteBuffer,
+             kPartitionTableBytes) != 0) {
     Serial.println("[MIG] Partition-table read-back verification failed.");
     return false;
   }
@@ -109,6 +122,25 @@ int nibble(char value) {
   if (value >= 'a' && value <= 'f') return value - 'a' + 10;
   if (value >= 'A' && value <= 'F') return value - 'A' + 10;
   return -1;
+}
+
+void logHttpsFailure(const char* operation, int status,
+                     WiFiClientSecure& client, uint32_t freeHeapBefore,
+                     uint32_t largestBlockBefore) {
+  char tlsError[128] = {};
+  const int tlsErrorCode = client.lastError(tlsError, sizeof(tlsError));
+  if (tlsErrorCode == -32512) {
+    Serial.printf(
+        "[MIG] %s TLS memory failure (HTTP %d); heap free/largest=%u/%u KB.\n",
+        operation, status,
+        static_cast<unsigned>(freeHeapBefore / 1024),
+        static_cast<unsigned>(largestBlockBefore / 1024));
+  } else if (tlsErrorCode != 0) {
+    Serial.printf("[MIG] %s transport/TLS failed (HTTP %d, error %d: %s).\n",
+                  operation, status, tlsErrorCode, tlsError);
+  } else {
+    Serial.printf("[MIG] %s request failed (HTTP %d).\n", operation, status);
+  }
 }
 
 bool startWifi() {
@@ -161,6 +193,20 @@ bool wifiReady() {
 }
 
 bool getSha256Manifest(uint8_t expected[32]) {
+  IPAddress githubAddress;
+  if (WiFi.hostByName("raw.githubusercontent.com", githubAddress) != 1) {
+    Serial.println("[MIG] Checksum DNS lookup failed.");
+    return false;
+  }
+
+  const uint32_t freeHeapBefore = ESP.getFreeHeap();
+  const uint32_t largestBlockBefore = ESP.getMaxAllocHeap();
+  Serial.printf("[MIG] Checksum host resolved to %s; time=%lu; heap=%u/%u KB.\n",
+                githubAddress.toString().c_str(),
+                static_cast<unsigned long>(time(nullptr)),
+                static_cast<unsigned>(freeHeapBefore / 1024),
+                static_cast<unsigned>(largestBlockBefore / 1024));
+
   WiFiClientSecure client;
   client.setCACert(GITHUB_ROOT_CA);
   HTTPClient http;
@@ -173,7 +219,8 @@ bool getSha256Manifest(uint8_t expected[32]) {
 
   const int status = http.GET();
   if (status != HTTP_CODE_OK) {
-    Serial.printf("[MIG] Checksum download failed (HTTP %d).\n", status);
+    logHttpsFailure("Checksum download", status, client, freeHeapBefore,
+                    largestBlockBefore);
     http.end();
     return false;
   }
@@ -199,6 +246,8 @@ bool getSha256Manifest(uint8_t expected[32]) {
 }
 
 bool installImage(const char* url, const uint8_t* expectedSha256) {
+  const uint32_t freeHeapBefore = ESP.getFreeHeap();
+  const uint32_t largestBlockBefore = ESP.getMaxAllocHeap();
   WiFiClientSecure client;
   client.setCACert(GITHUB_ROOT_CA);
   HTTPClient http;
@@ -211,7 +260,8 @@ bool installImage(const char* url, const uint8_t* expectedSha256) {
 
   const int status = http.GET();
   if (status != HTTP_CODE_OK) {
-    Serial.printf("[MIG] Firmware download failed (HTTP %d).\n", status);
+    logHttpsFailure("Firmware download", status, client, freeHeapBefore,
+                    largestBlockBefore);
     http.end();
     return false;
   }

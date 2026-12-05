@@ -55,6 +55,19 @@ class PartitionLayoutTests(unittest.TestCase):
             LEGACY_OTA_SLOT_BYTES,
         )
 
+        self.assertEqual(
+            config["env:esp32dev_migration"]["board_build.partitions"],
+            "partitions_ble_ota.csv",
+        )
+        self.assertEqual(
+            config["env:esp32dev_migration"]["build_src_filter"],
+            "-<*> +<partition_migration_bridge.cpp>",
+        )
+        self.assertEqual(
+            int(config["env:esp32dev_migration"]["board_upload.maximum_size"]),
+            EXPECTED_LAYOUTS["partitions_ble_ota.csv"]["app0"][3],
+        )
+
         self.assertEqual(config["env:esp32dev_8mb"]["board_upload.flash_size"], "8MB")
         self.assertEqual(
             config["env:esp32dev_8mb"]["board_build.partitions"],
