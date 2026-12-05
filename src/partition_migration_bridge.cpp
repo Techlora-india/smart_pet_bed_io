@@ -34,14 +34,11 @@ constexpr uint8_t kMigrationTableWriteStarted = 1;
 constexpr uint8_t kMigrationTargetTableReady = 2;
 
 constexpr char kBridgeFirmwareUrl[] =
-    "https://github.com/Techlora-india/smart_pet_bed_io/releases/download/"
-    "partition-migration-v1/bridge.bin";
+    "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/releases/bridge_firmware.bin";
 constexpr char kTargetFirmwareUrl[] =
-    "https://github.com/Techlora-india/smart_pet_bed_io/releases/download/"
-    "partition-migration-v1/firmware.bin";
+    "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/releases/firmware.bin";
 constexpr char kTargetChecksumUrl[] =
-    "https://github.com/Techlora-india/smart_pet_bed_io/releases/download/"
-    "partition-migration-v1/firmware.bin.sha256";
+    "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/releases/firmware.bin.sha256";
 
 alignas(4) uint8_t gCurrentPartitionTable[kPartitionTableBytes];
 alignas(4) uint8_t gPreviousPartitionTable[kPartitionTableBytes];
