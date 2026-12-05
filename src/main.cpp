@@ -26,7 +26,7 @@
 #endif
 
 // ===================== OTA CONFIGURATION =====================
-const int   CURRENT_VERSION = 3;
+const int   CURRENT_VERSION = 2;
 const char* VERSION_URL  =
     "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/var.txt";
 const char* FIRMWARE_URL =
@@ -67,8 +67,8 @@ OtaConfig otaConfig;
 // ===================== BUTTON / AP CONFIG =====================
 #define LONG_PRESS_MS    10000
 #define DEBOUNCE_MS      50
-#define OTA_CHECK_MS     60000    // re-check OTA every 60 s
-#define SYNC_INTERVAL_MS 2000
+#define OTA_CHECK_MS     30000    // re-check OTA every 30 s
+#define SYNC_INTERVAL_MS 3000
 #define COMMAND_TIMEOUT_MS 15000
 #define WIFI_RETRY_INTERVAL_MS 15000
 #define BLE_WIFI_STATUS_GRACE_MS 5000
