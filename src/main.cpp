@@ -26,7 +26,7 @@
 #endif
 
 // ===================== OTA CONFIGURATION =====================
-const int   CURRENT_VERSION = 2;
+const int   CURRENT_VERSION = 5;
 const char* VERSION_URL  =
     "https://raw.githubusercontent.com/Techlora-india/smart_pet_bed_io/main/var.txt";
 const char* FIRMWARE_URL =
