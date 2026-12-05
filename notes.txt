@@ -1,0 +1,1 @@
+need to release under releases/fimware.bin from 6th version 
